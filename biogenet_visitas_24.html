@@ -2315,7 +2315,7 @@ async function validateRepAccess(rep) {
 // ═══════════════════════════════════════════════════════════
 // SISTEMA DE ACTUALIZACIÓN AUTOMÁTICA
 // ═══════════════════════════════════════════════════════════
-const APP_VERSION = '2026-11-18-102418';
+const APP_VERSION = '2026-12-16-115520';
 
 async function checkForUpdates() {
   try {
@@ -4184,9 +4184,20 @@ async function gerenteAprobarModificacion(s){
       try { await sbRequest('PATCH', '/marketing_asignaciones?medico=eq.' + o + '&rep=' + inReps, { medico: nuevo }); }
       catch(e){ avisos.push('obsequios: ' + e.message); }
       try {
-        var ub = await sbRequest('GET', '/ubicaciones?tipo=eq.medico&nombre=eq.' + o + '&rep=' + inReps + '&select=id,rep');
+        var ub = await sbRequest('GET', '/ubicaciones?tipo=eq.medico&nombre=eq.' + o + '&rep=' + inReps + '&select=id,rep,fecha');
         for (var i = 0; i < (ub||[]).length; i++) {
-          await sbRequest('PATCH', '/ubicaciones?id=eq.' + ub[i].id, { nombre: nuevo, ref_id: ub[i].rep + '||' + nuevo });
+          // Si el rep ya capturó GPS con el nombre nuevo, (tipo, ref_id) chocaría:
+          // se conserva la captura más reciente y se borra la otra.
+          var refN = ub[i].rep + '||' + nuevo;
+          var ya = await sbRequest('GET', '/ubicaciones?tipo=eq.medico&ref_id=eq.' + encodeURIComponent(refN) + '&select=id,fecha');
+          if (ya && ya.length) {
+            if (String(ya[0].fecha||'') >= String(ub[i].fecha||'')) {
+              await sbRequest('DELETE', '/ubicaciones?id=eq.' + ub[i].id);
+              continue;
+            }
+            await sbRequest('DELETE', '/ubicaciones?id=eq.' + ya[0].id);
+          }
+          await sbRequest('PATCH', '/ubicaciones?id=eq.' + ub[i].id, { nombre: nuevo, ref_id: refN });
         }
       } catch(e){ avisos.push('GPS: ' + e.message); }
       try { await _copiarTelMedico(orig, nuevo); } catch(e){ avisos.push('teléfono: ' + e.message); }
