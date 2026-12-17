@@ -2315,7 +2315,7 @@ async function validateRepAccess(rep) {
 // ═══════════════════════════════════════════════════════════
 // SISTEMA DE ACTUALIZACIÓN AUTOMÁTICA
 // ═══════════════════════════════════════════════════════════
-const APP_VERSION = '2026-12-16-115520';
+const APP_VERSION = '2026-12-17-084753';
 
 async function checkForUpdates() {
   try {
@@ -3842,10 +3842,15 @@ async function _gerenteAprobarSolicitud(id){
       try {
         var repsB = repYCompanero(s.rep_solicita);
         var inRepsB = encodeURIComponent('in.(' + repsB.map(function(r){ return '"' + r + '"'; }).join(',') + ')');
-        await sbRequest('DELETE', '/marketing_asignaciones?estado=eq.seleccionado&medico=eq.' + encodeURIComponent(String(s.nombre||'').trim()) + '&rep=' + inRepsB);
+        // En campañas precargadas no se borra: el órgano es parte del cupo del
+        // visitador y le aparece como "ya no está en tu panel" para cambiarlo.
+        var precIds = (MARKETING_CAMPANAS||[]).filter(_campPrecargada).map(function(c){ return c.id; });
+        await sbRequest('DELETE', '/marketing_asignaciones?estado=eq.seleccionado&medico=eq.' + encodeURIComponent(String(s.nombre||'').trim()) + '&rep=' + inRepsB
+          + (precIds.length ? '&campana_id=not.in.(' + precIds.join(',') + ')' : ''));
         var nomB = String(s.nombre||'').toUpperCase().trim();
         MARKETING_ASIGNACIONES = (MARKETING_ASIGNACIONES||[]).filter(function(a){
-          return !(a.estado === 'seleccionado' && repsB.indexOf(a.rep) >= 0 && String(a.medico||'').toUpperCase().trim() === nomB);
+          return !(a.estado === 'seleccionado' && repsB.indexOf(a.rep) >= 0 && String(a.medico||'').toUpperCase().trim() === nomB
+            && precIds.indexOf(a.campana_id) < 0);
         });
       } catch(e){ console.warn('No se pudieron quitar obsequios pendientes:', e.message); }
     }
@@ -4740,7 +4745,10 @@ async function mktDesmarcar(asigId){
 async function mktMarcarEntregado(asigId, comentario, fecha){
   try {
     var body = { estado:'entregado', fecha_entrega: fecha || (typeof todayISO==='function'?todayISO():new Date().toISOString().slice(0,10)) };
-    if (comentario) body.comentario = comentario;
+    // En campañas precargadas el comentario guarda el órgano: se conserva al entregar
+    var org = _mktOrgano((MARKETING_ASIGNACIONES||[]).find(function(a){ return a.id === asigId; }));
+    if (org) body.comentario = 'Órgano: ' + org + (comentario ? ' · ' + comentario : '');
+    else if (comentario) body.comentario = comentario;
     var rows = await sbRequest('PATCH', '/marketing_asignaciones?id=eq.'+asigId, body);
     var idx = MARKETING_ASIGNACIONES.findIndex(function(a){ return a.id === asigId; });
     if (idx >= 0 && rows && rows[0]) MARKETING_ASIGNACIONES[idx] = rows[0];
@@ -4842,6 +4850,7 @@ function renderMarketingList(){
   }
   var camp = MARKETING_CAMPANAS.find(function(c){ return c.id === MKT_CAMPANA_ID; });
   if (!camp){ el.innerHTML = '<div class="empty"><p>Campaña no encontrada.</p></div>'; return; }
+  if (_campPrecargada(camp)) return renderMktPrecargada(camp, el, info);
   var q = (document.getElementById('mkt-search')||{}).value || '';
   var qn = normGpsName(q);
   var panelMed = (PANEL[CU] || []).slice();
@@ -4901,6 +4910,120 @@ function renderMarketingList(){
         return '<tr style="background:'+bg+'"><td style="padding:9px 11px;border-bottom:1px solid #EEF3F0"><div style="font-weight:700">'+esc_(m.nombre)+'</div><div style="font-size:11px;color:var(--t3);margin-top:2px">'+esc_((m.especialidad||'')+' · '+(m.ciudad||''))+'</div>'+_mktHistorialHtml(camp.id, m.nombre)+'</td>'
           + '<td style="padding:9px 11px;border-bottom:1px solid #EEF3F0">'+estCell+'</td>'
           + '<td style="padding:9px 11px;border-bottom:1px solid #EEF3F0;text-align:right;white-space:nowrap">'+actCell+'</td></tr>';
+      }).join('')
+    + '</tbody></table></div>';
+}
+
+// ── Campañas con lista precargada (p. ej. ORGANOS ENERO) ──
+// El gerente carga de antemano qué médico recibe qué órgano; el órgano va en
+// el comentario ("Órgano: Corazón"). El visitador no agrega ni borra médicos:
+// solo entrega o cambia un médico por otro de su panel (el órgano pasa al nuevo),
+// así su cupo se mantiene.
+function _campPrecargada(c){ return !!(c && /precargad/i.test(c.descripcion||'')); }
+function _mktOrgano(a){
+  var m = /^Órgano: ([^·]+)/.exec((a && a.comentario) || '');
+  return m ? m[1].trim() : '';
+}
+var MKT_SWAP_ID = null;   // asignación que el visitador está cambiando de médico
+function mktCambiar(asigId){ MKT_SWAP_ID = asigId; renderMarketingList(); window.scrollTo(0, 0); }
+function mktCancelarCambio(){ MKT_SWAP_ID = null; renderMarketingList(); }
+async function mktElegirCambio(m){
+  var a = (MARKETING_ASIGNACIONES||[]).find(function(x){ return x.id === MKT_SWAP_ID; });
+  if (!a){ MKT_SWAP_ID = null; renderMarketingList(); return; }
+  var org = _mktOrgano(a) || 'obsequio';
+  if (!confirm('¿Entregar el ' + org + ' a ' + m.nombre + ' en lugar de ' + a.medico + '?')) return;
+  try {
+    var rows = await sbRequest('PATCH', '/marketing_asignaciones?id=eq.' + a.id + '&estado=eq.seleccionado',
+      { medico: m.nombre, especialidad: m.especialidad||'', ciudad: m.ciudad||'' });
+    if (!rows || !rows.length) throw new Error('La asignación ya no está pendiente. Sincroniza e intenta de nuevo.');
+    var idx = MARKETING_ASIGNACIONES.findIndex(function(x){ return x.id === a.id; });
+    if (idx >= 0) MARKETING_ASIGNACIONES[idx] = rows[0];
+    MKT_SWAP_ID = null;
+    renderMarketingList();
+    if (typeof showToast==='function') showToast('✓ ' + org + ' ahora es para ' + m.nombre);
+  } catch(e){
+    if (String(e.message).indexOf('409')>=0 || String(e.message).indexOf('duplicate')>=0){
+      alert('Ese médico ya está asignado en esta campaña a otro visitador. Elige otro.');
+      await loadMarketingAsignaciones(); renderMarketingList();
+    } else alert('Error: ' + e.message);
+  }
+}
+async function mktDeshacerEntrega(asigId){
+  var a = (MARKETING_ASIGNACIONES||[]).find(function(x){ return x.id === asigId; });
+  if (!a || !confirm('¿Deshacer la entrega a ' + a.medico + '? Vuelve a quedar pendiente.')) return;
+  var org = _mktOrgano(a);
+  try {
+    var rows = await sbRequest('PATCH', '/marketing_asignaciones?id=eq.' + asigId,
+      { estado: 'seleccionado', fecha_entrega: null, comentario: org ? 'Órgano: ' + org : '' });
+    var idx = MARKETING_ASIGNACIONES.findIndex(function(x){ return x.id === asigId; });
+    if (idx >= 0 && rows && rows[0]) MARKETING_ASIGNACIONES[idx] = rows[0];
+    renderMarketingList();
+  } catch(e){ alert('Error: ' + e.message); }
+}
+function renderMktPrecargada(camp, el, info){
+  var mias = (MARKETING_ASIGNACIONES||[]).filter(function(a){ return a.campana_id === camp.id && a.rep === CU; });
+  var enPanel = {};
+  (PANEL[CU]||[]).forEach(function(m){ enPanel[String(m.nombre||'').toUpperCase().trim()] = m; });
+  var swap = MKT_SWAP_ID ? mias.find(function(a){ return a.id === MKT_SWAP_ID; }) : null;
+  if (MKT_SWAP_ID && !swap) MKT_SWAP_ID = null;
+  var ent = mias.filter(function(a){ return a.estado === 'entregado'; }).length;
+  var pend = mias.length - ent;
+  var q = normGpsName((document.getElementById('mkt-search')||{}).value || '');
+  var pasa = function(nombre, esp, ciudad, org){
+    return !q || [nombre, esp, ciudad, org].some(function(s){ return normGpsName(s||'').indexOf(q) >= 0; });
+  };
+  if (info){
+    info.innerHTML = 'Tu cupo: <b>' + mias.length + '</b> · <span style="color:#1A5C3A"><b>' + ent + '</b> entregados</span>'
+      + (pend > 0 ? ' · <span style="color:#C47A0A"><b>' + pend + '</b> por entregar</span>' : (mias.length ? ' · <span style="color:#1A5C3A">✓ todo entregado</span>' : ''))
+      + '<div style="margin-top:4px">Cada médico tiene asignado su órgano. Si no puedes entregarle, usa <b>🔄 Cambiar</b> y elige otro médico de tu panel: el órgano pasa al nuevo.</div>';
+  }
+  var th = '<thead><tr style="background:#F1F6F3"><th style="text-align:left;padding:9px 11px;font-weight:700;color:var(--t2)">Médico</th><th style="text-align:left;padding:9px 11px;font-weight:700;color:var(--t2)">Estado</th><th style="text-align:right;padding:9px 11px;font-weight:700;color:var(--t2)">Acción</th></tr></thead>';
+  var td = 'padding:9px 11px;border-bottom:1px solid #EEF3F0';
+  var btn = function(onclick, txt, col, fill){
+    return '<button onclick="' + onclick + '" style="padding:6px 10px;border-radius:6px;border:1px solid ' + col + ';background:' + (fill ? col : '#fff') + ';color:' + (fill ? '#fff' : col) + ';font-weight:700;font-size:11.5px;cursor:pointer;font-family:var(--f);margin-left:3px">' + txt + '</button>';
+  };
+  if (swap){
+    // Elegir el médico que recibirá el órgano: médicos del panel sin asignación en esta campaña
+    var lista = (PANEL[CU]||[]).filter(function(m){ return !_findAsig(camp.id, m.nombre) && pasa(m.nombre, m.especialidad, m.ciudad); })
+      .sort(function(a,b){ return (a.nombre||'').localeCompare(b.nombre||''); });
+    el.innerHTML = '<div class="card" style="padding:12px 14px;margin-bottom:8px;border-left:4px solid #8B5CF6;background:#FAF5FF">'
+      + '<div style="font-size:13px">Elige el médico que recibirá el <b>' + esc_(_mktOrgano(swap) || 'obsequio') + '</b> en lugar de <b>' + esc_(swap.medico) + '</b>.</div>'
+      + '<div style="font-size:11.5px;color:var(--t3);margin-top:3px">Usa el buscador de arriba para filtrar por especialidad o ciudad.</div>'
+      + '<div style="margin-top:8px">' + btn('mktCancelarCambio()', 'Cancelar', '#666', false) + '</div></div>'
+      + '<div class="card" style="padding:0;overflow:hidden"><table style="width:100%;border-collapse:collapse;font-size:12.5px">' + th + '<tbody>'
+      + (lista.length ? lista.map(function(m, i){
+          return '<tr style="background:' + (i%2 ? '#FBFDFC' : '#fff') + '"><td style="' + td + '"><div style="font-weight:700">' + esc_(m.nombre) + '</div><div style="font-size:11px;color:var(--t3);margin-top:2px">' + esc_((m.especialidad||'') + ' · ' + (m.ciudad||'')) + '</div>' + _mktHistorialHtml(camp.id, m.nombre) + '</td>'
+            + '<td style="' + td + '"><span style="color:var(--t3);font-size:11.5px">disponible</span></td>'
+            + '<td style="' + td + ';text-align:right;white-space:nowrap">' + btn('mktElegirCambio(' + JSON.stringify({nombre:m.nombre,especialidad:m.especialidad||'',ciudad:m.ciudad||''}).replace(/"/g,'&quot;') + ')', '↔ Darle este', '#8B5CF6', true) + '</td></tr>';
+        }).join('') : '<tr><td colspan="3" style="padding:14px;color:var(--t3)">No hay médicos disponibles con ese filtro.</td></tr>')
+      + '</tbody></table></div>';
+    return;
+  }
+  if (!mias.length){ el.innerHTML = '<div class="empty"><div class="empty-ico">🎁</div><p>No tienes médicos asignados en esta campaña.</p></div>'; return; }
+  var filas = mias.filter(function(a){ return pasa(a.medico, a.especialidad, a.ciudad, _mktOrgano(a)); })
+    .sort(function(a, b){
+      var fa = enPanel[String(a.medico||'').toUpperCase().trim()] ? 1 : 0, fb = enPanel[String(b.medico||'').toUpperCase().trim()] ? 1 : 0;
+      return (fa - fb) || ((a.estado === 'entregado') - (b.estado === 'entregado')) || (a.medico||'').localeCompare(b.medico||'');
+    });
+  el.innerHTML = '<div class="card" style="padding:0;overflow:hidden"><table style="width:100%;border-collapse:collapse;font-size:12.5px">' + th + '<tbody>'
+    + filas.map(function(a, i){
+        var fuera = !enPanel[String(a.medico||'').toUpperCase().trim()];
+        var org = _mktOrgano(a);
+        var est, act;
+        if (a.estado === 'entregado'){
+          est = '<span style="color:#1A5C3A;font-weight:700;font-size:11.5px">✓ Entregado ' + (a.fecha_entrega ? fmtShort(a.fecha_entrega) : '') + '</span>';
+          act = btn('mktDeshacerEntrega(' + a.id + ')', '↩', '#C0392B', false);
+        } else if (fuera){
+          est = '<span style="color:#C0392B;font-weight:700;font-size:11.5px">⚠ Ya no está en tu panel</span>';
+          act = btn('mktCambiar(' + a.id + ')', '🔄 Cambiar', '#8B5CF6', true);
+        } else {
+          est = '<span style="color:#8B5CF6;font-weight:700;font-size:11.5px">🎁 Por entregar</span>';
+          act = btn('mktEntregarUno(' + a.id + ')', '✓ Entregar', '#1A5C3A', true) + btn('mktCambiar(' + a.id + ')', '🔄 Cambiar', '#8B5CF6', false);
+        }
+        return '<tr style="background:' + (fuera && a.estado !== 'entregado' ? '#FEF2F2' : (i%2 ? '#FBFDFC' : '#fff')) + '"><td style="' + td + '"><div style="font-weight:700">' + esc_(a.medico) + '</div>'
+          + '<div style="font-size:11px;color:var(--t3);margin-top:2px">' + esc_((a.especialidad||'') + ' · ' + (a.ciudad||'')) + '</div>'
+          + (org ? '<div style="margin-top:4px;display:inline-block;font-size:11.5px;font-weight:700;color:#6D28D9;background:#F3E8FF;border:1px solid #DDD6FE;border-radius:5px;padding:2px 7px">🎁 ' + esc_(org) + '</div>' : '')
+          + '</td><td style="' + td + '">' + est + '</td><td style="' + td + ';text-align:right;white-space:nowrap">' + act + '</td></tr>';
       }).join('')
     + '</tbody></table></div>';
 }
@@ -5081,6 +5204,7 @@ async function exportMarketingExcel(campId){
       Médico: a.medico,
       Especialidad: a.especialidad||'',
       Ciudad: a.ciudad||'',
+      Órgano: _mktOrgano(a),
       Estado: a.estado,
       'Fecha entrega': a.fecha_entrega||'',
       Comentario: a.comentario||'',
@@ -5436,7 +5560,7 @@ function renderObsequiosCard(){
     var f = a.fecha_entrega ? new Date(a.fecha_entrega+'T12:00:00').toLocaleDateString('es-EC',{day:'numeric',month:'short',year:'numeric'}) : '';
     return '<div style="display:flex;align-items:center;gap:10px;padding:10px 14px;border:1px solid #BBF7D0;border-radius:10px;background:#F0FDF4;margin-bottom:8px">'
       + '<div style="font-size:18px">✅</div>'
-      + '<div style="flex:1"><div style="font-size:13.5px;font-weight:700;color:#1A5C3A">'+esc_(nombre)+' — ya entregado</div>'
+      + '<div style="flex:1"><div style="font-size:13.5px;font-weight:700;color:#1A5C3A">'+esc_(nombre)+(_mktOrgano(a) ? ' ('+esc_(_mktOrgano(a))+')' : '')+' — ya entregado</div>'
       + '<div style="font-size:11.5px;color:var(--t3);margin-top:2px">'+(f ? 'El '+esc_(f) : 'Fecha no registrada')+(a.rep !== CU ? ' · por '+esc_(a.rep) : '')+'</div></div>'
       + '</div>';
   }).join('');
@@ -5447,8 +5571,8 @@ function renderObsequiosCard(){
     return '<div id="'+rowId+'" onclick="toggleObsequio('+a.id+')" style="display:flex;align-items:center;gap:12px;padding:12px 14px;border:2px solid #E9D5FF;border-radius:10px;background:#fff;margin-bottom:8px;cursor:pointer;transition:all .15s">'
       + '<div class="obseq-box" style="width:28px;height:28px;border:2px solid #8B5CF6;border-radius:6px;background:#fff;display:flex;align-items:center;justify-content:center;flex-shrink:0;transition:all .15s"><span class="obseq-check-mark" style="display:none;color:#fff;font-size:20px;font-weight:900;line-height:1">✓</span></div>'
       + '<input type="checkbox" class="obseq-check" data-asig-id="'+a.id+'" style="display:none">'
-      + '<div style="flex:1"><div style="font-size:14px;font-weight:700;color:#8B5CF6">🎁 '+esc_(nombre)+'</div>'
-      +   (camp && camp.descripcion ? '<div style="font-size:11.5px;color:var(--t3);margin-top:2px">'+esc_(camp.descripcion)+'</div>' : '')
+      + '<div style="flex:1"><div style="font-size:14px;font-weight:700;color:#8B5CF6">🎁 '+esc_(nombre)+(_mktOrgano(a) ? ' — '+esc_(_mktOrgano(a)) : '')+'</div>'
+      +   (camp && camp.descripcion && !_campPrecargada(camp) ? '<div style="font-size:11.5px;color:var(--t3);margin-top:2px">'+esc_(camp.descripcion)+'</div>' : '')
       +   '<div class="obseq-status" style="font-size:11.5px;color:var(--t3);margin-top:3px;font-weight:600">Toca para marcar como entregado</div>'
       + '</div>'
       + '</div>';
